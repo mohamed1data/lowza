@@ -3,8 +3,8 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const n=v=>Number(v||0).toLocaleString('ar-EG'),money=v=>n(v)+' ج.م';
 const row=(a,b)=>`<div class="order-row"><div>${a}</div><strong>${b}</strong></div>`;
 const list=(title,rows)=>`<h2>${title}</h2>${rows.join('')||'<div class="empty">لسه مفيش بيانات.</div>'}`;
-function render(d,sample){
- app.innerHTML=(sample?'<p><b>أرقام توضيحية للعرض، مش بيانات حقيقية.</b></p>':'')+
+function render(d){
+ app.innerHTML=
  `<div class="stats">${[['مبيعات النهارده',money(d.today)],['آخر ٧ أيام',money(d.week)],['قعدات الأسبوع',n(d.sessions)],['متوسط الفاتورة',money(d.sessions?Math.round(d.week/d.sessions):0)]].map(([a,b])=>`<div class="stat"><small>${a}</small><strong>${b}</strong></div>`).join('')}</div>`+
  list('الأكثر طلباً',d.top.map(x=>row(esc(x.name),n(x.n))))+
  list('ساعات الزحمة',d.hours.map(x=>row('الساعة '+n(x.h)+':٠٠',n(x.n)+' طلب')))+
@@ -20,5 +20,4 @@ async function load(){
  catch(e){app.innerHTML=`<div class="empty">${esc(e.message)}</div>`}
 }
 document.getElementById('refresh').onclick=load;
-document.getElementById('sample').onclick=()=>render({today:3450,week:21800,sessions:164,top:[{name:'سوفت فانيليا',n:132},{name:'آيس لاتيه',n:97},{name:'وافل شوكولاتة',n:61}],hours:[{h:21,n:48},{h:22,n:41},{h:19,n:33}],gifts:{earned:23,used:17},customers:[{nick:'ميزو',phone:'01000000000',offers:false,visits:7,last:Date.now()/1000}]},true);
 load();
