@@ -60,7 +60,8 @@ async function report(pool){
  const hours=await query(pool,"SELECT EXTRACT(HOUR FROM to_timestamp(created) AT TIME ZONE 'Africa/Cairo')::int h,COUNT(*)::int n FROM lowza_orders WHERE status='paid' AND created>$1 GROUP BY 1 ORDER BY 2 DESC LIMIT 5",[week]);
  const customers=await query(pool,"SELECT c.nick,c.phone,c.offers,COUNT(DISTINCT o.session_id) FILTER (WHERE o.status='paid')::int visits,MAX(o.created) last FROM lowza_customers c LEFT JOIN lowza_orders o ON o.guest=c.guest GROUP BY c.guest ORDER BY last DESC NULLS LAST LIMIT 200");
  const gifts=await one(pool,"SELECT COALESCE(SUM(v/3),0)::int earned,COALESCE(SUM(used),0)::int used FROM (SELECT COUNT(DISTINCT session_id) FILTER (WHERE status='paid') v,SUM(reward) FILTER (WHERE status!='cancelled') used FROM lowza_orders GROUP BY guest) x");
- return {...s,top,hours,customers,gifts};
+ const q=await one(pool,"SELECT COALESCE(SUM(total) FILTER (WHERE (to_timestamp(created) AT TIME ZONE 'Africa/Cairo')::date=(now() AT TIME ZONE 'Africa/Cairo')::date),0)::int today,COALESCE(SUM(total) FILTER (WHERE created>$1),0)::int week,COUNT(*) FILTER (WHERE created>$1)::int n FROM lowza_counter WHERE status IN ('paid','done')",[week]);
+ return {...s,today:s.today+q.today,week:s.week+q.week,sessions:s.sessions+q.n,top,hours,customers,gifts};
 }
 async function handleGet(action,req,res,url){
  const pool=getPool();
@@ -83,21 +84,57 @@ async function handleGet(action,req,res,url){
   const history=await query(pool,"SELECT s.id,s.table_id,s.closed,COALESCE(SUM(CASE WHEN o.status='paid' THEN o.total ELSE 0 END),0)::INTEGER total FROM lowza_sessions s LEFT JOIN lowza_orders o ON o.session_id=s.id WHERE s.state='closed' GROUP BY s.id ORDER BY s.closed DESC LIMIT 20");
   return send(res,200,{tables,history});
  }
+ if(action==='staff'){
+  check(isAdmin(req),'سجّل دخول الكاشير الأول',401);
+  return send(res,200,{calls:await query(pool,'SELECT * FROM lowza_calls WHERE NOT done ORDER BY id'),counter:await query(pool,"SELECT * FROM lowza_counter WHERE status IN ('new','paid') ORDER BY id")});
+ }
  if(action==='qr'){
   const table=Number(url.searchParams.get('table')||1);check(Number.isInteger(table),'ترابيزة غير صحيحة');const r=await one(pool,'SELECT token FROM lowza_tables WHERE id=$1',[table]);check(r,'ترابيزة غير موجودة',404);
   const png=await QRCode.toBuffer(baseURL(req)+'/t/'+r.token,{width:600,margin:3});res.statusCode=200;res.setHeader('Content-Type','image/png');res.setHeader('Cache-Control','no-store');return res.end(png);
  }
  throw new HttpError(404,'المسار مش موجود');
 }
+function price(items){
+ check(Array.isArray(items)&&items.length>=1&&items.length<=30,'السلة فاضية');
+ return items.map(x=>{const m=MENU.find(m=>m.id===x?.id),extra=x?.extras||[];
+  check(m&&Number.isInteger(x.qty)&&x.qty>=1&&x.qty<=20&&m.sizes[x.size]&&Array.isArray(extra)&&extra.every(e=>m.extras.includes(e)),'اختيارات غير صحيحة');
+  return {id:m.id,name:m.name,size:m.sizes[x.size][0],size_index:x.size,extras:extra.map(e=>EXTRAS[e].name),extra_ids:extra,qty:x.qty,unit:m.price+m.sizes[x.size][1]+extra.reduce((s,e)=>s+EXTRAS[e].price,0)}});
+}
+const sum=l=>l.reduce((s,i)=>s+i.unit*i.qty,0);
 async function write(action,req,d){
  const g=guestId(req);
- if(['open','close','status'].includes(action))check(isAdmin(req),'سجّل دخول الكاشير الأول',401);
- if(['join','order','profile'].includes(action))check(g,'حدّث صفحة المنيو الأول',401);
+ if(['open','close','status','call_done','quick_status','add','discount'].includes(action))check(isAdmin(req),'سجّل دخول الكاشير الأول',401);
+ if(['join','order','profile','call','quick'].includes(action))check(g,'حدّث صفحة المنيو الأول',401);
  return transaction(async c=>{
   if(action==='profile'){
    const nick=String(d.nick||'').trim(),phone=String(d.phone||'').trim();
    check(nick.length>=1&&nick.length<=24&&(!phone||/^01\d{9}$/.test(phone)),'راجع الاسم ورقم الموبايل');
    await c.query('INSERT INTO lowza_customers VALUES($1,$2,$3,$4,$5) ON CONFLICT(guest) DO UPDATE SET nick=$2,phone=$3,offers=$4,updated=$5',[g,nick,phone,d.offers===true&&!!phone,now()]);return {ok:true};
+  }
+  if(action==='call'){
+   const kind=d.kind==='bill'?'الحساب':'الويتر';
+   const s=await one(c,"SELECT s.table_id FROM lowza_sessions s JOIN lowza_participants p ON p.session_id=s.id WHERE s.id=$1 AND s.state='open' AND p.guest=$2",[d.session,g]);check(s,'انضم للقعدة الأول');
+   if(!await one(c,'SELECT 1 FROM lowza_calls WHERE table_id=$1 AND kind=$2 AND NOT done',[s.table_id,kind]))await c.query('INSERT INTO lowza_calls(table_id,kind) VALUES($1,$2)',[s.table_id,kind]);return {ok:true};
+  }
+  if(action==='quick'){
+   const items=price(d.items);
+   check(Number((await one(c,"SELECT COUNT(*) n FROM lowza_counter WHERE status='new'")).n)<30,'فيه طلبات كتير مستنية، اطلب من الكاشير');
+   return await one(c,'INSERT INTO lowza_counter(items,total,created) VALUES($1::jsonb,$2,$3) RETURNING id,total',[JSON.stringify(items),sum(items),now()]);
+  }
+  if(action==='call_done'){await c.query('UPDATE lowza_calls SET done=TRUE WHERE id=$1',[Number(d.id)]);return {ok:true}}
+  if(action==='quick_status'){
+   const next={new:['paid','cancelled'],paid:['done']},r=await one(c,'SELECT status FROM lowza_counter WHERE id=$1 FOR UPDATE',[Number(d.id)]);check(r&&next[r.status]?.includes(d.status),'تغيير غير مسموح');
+   await c.query('UPDATE lowza_counter SET status=$1 WHERE id=$2',[d.status,Number(d.id)]);return {ok:true};
+  }
+  if(action==='add'){
+   const s=await one(c,"SELECT id FROM lowza_sessions WHERE table_id=$1 AND state='open' FOR UPDATE",[Number(d.table)]);check(s,'افتح الترابيزة الأول');
+   const items=price(d.items),id=randomBytes(5).toString('hex').toUpperCase();
+   await c.query("INSERT INTO lowza_orders VALUES($1,$2,'cashier',$1,'الكاشير',$3::jsonb,$4,'','accepted',0,$5)",[id,s.id,JSON.stringify(items),sum(items),now()]);return {id};
+  }
+  if(action==='discount'){
+   const p=Number(d.percent);check(Number.isInteger(p)&&p>=0&&p<=50,'الخصم من ٠ لـ ٥٠٪');
+   const s=await one(c,"SELECT id FROM lowza_sessions WHERE table_id=$1 AND state='open' FOR UPDATE",[Number(d.table)]);check(s,'الترابيزة مش مفتوحة');
+   for(const o of await query(c,"SELECT id,items FROM lowza_orders WHERE session_id=$1 AND status!='cancelled'",[s.id]))await c.query('UPDATE lowza_orders SET total=$1 WHERE id=$2',[Math.max(1,Math.round(sum(o.items)*(100-p)/100)),o.id]);return {ok:true};
   }
   if(action==='open'){
    const table=Number(d.table);check(Number.isInteger(table),'ترابيزة غير صحيحة');
